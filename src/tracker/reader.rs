@@ -1,4 +1,4 @@
-use std::{pin::Pin, sync::Arc, time::Duration};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use crate::handler::{get_handler, Handlers};
 use anyhow::{Context as _, Result};
@@ -20,6 +20,7 @@ use super::config;
 const SUBMISSION_QUEUE_CAPACITY: usize = 100;
 const ENTRY_SUBMISSION_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(15);
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub async fn read_tracker(
     id: PeripheralId,
@@ -32,16 +33,45 @@ pub async fn read_tracker(
         .await
         .context("failed to access discovered tracker")?;
 
-    tracker.connect().await?;
+    tracker
+        .connect()
+        .await
+        .context("failed to connect to tracker")?;
     info!("Connected");
 
-    if setup {
-        setup_tracker_config(&tracker).await?;
+    // Always release the connection: a tracker left connected stops advertising and
+    // cannot be rediscovered when scanning resumes.
+    run_then_disconnect(
+        async {
+            if setup {
+                setup_tracker_config(&tracker).await?;
+            }
+            read_orientation(&tracker, setup, shutdown).await
+        },
+        async {
+            tracker
+                .disconnect()
+                .await
+                .context("failed to disconnect from tracker")
+        },
+        DISCONNECT_TIMEOUT,
+    )
+    .await
+}
+
+async fn run_then_disconnect<W, D>(work: W, disconnect: D, timeout: Duration) -> Result<()>
+where
+    W: Future<Output = Result<()>>,
+    D: Future<Output = Result<()>>,
+{
+    let result = work.await;
+    match tokio::time::timeout(timeout, disconnect).await {
+        Ok(Ok(())) => debug!("Disconnected from tracker"),
+        // Expected when the tracker already dropped the connection itself.
+        Ok(Err(error)) => debug!("{error:#}"),
+        Err(_) => warn!("Tracker disconnect did not finish within {timeout:?}"),
     }
-
-    read_orientation(&tracker, setup, shutdown).await?;
-
-    Ok(())
+    result
 }
 
 async fn setup_tracker_config(tracker: &impl Peripheral) -> Result<()> {
@@ -375,8 +405,58 @@ mod tests {
 
     use super::{
         finish_submissions, format_time_spent, process_orientations, queue_entry,
-        record_entry_with_timeout, SUBMISSION_QUEUE_CAPACITY,
+        record_entry_with_timeout, run_then_disconnect, SUBMISSION_QUEUE_CAPACITY,
     };
+
+    #[tokio::test]
+    async fn disconnects_after_the_reader_succeeds_or_fails() {
+        for work_fails in [false, true] {
+            let disconnects = AtomicUsize::new(0);
+            let result = run_then_disconnect(
+                async {
+                    if work_fails {
+                        anyhow::bail!("handler setup failed");
+                    }
+                    Ok(())
+                },
+                async {
+                    disconnects.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                Duration::from_secs(1),
+            )
+            .await;
+
+            assert_eq!(disconnects.load(Ordering::SeqCst), 1);
+            assert_eq!(result.is_err(), work_fails);
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_failures_and_hangs_do_not_replace_the_reader_result() {
+        let failed = run_then_disconnect(
+            async { Ok(()) },
+            async { anyhow::bail!("already disconnected") },
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(failed.is_ok());
+
+        let hung = tokio::time::timeout(
+            Duration::from_secs(1),
+            run_then_disconnect(
+                async { anyhow::bail!("notifications failed") },
+                std::future::pending(),
+                Duration::from_millis(10),
+            ),
+        )
+        .await
+        .expect("a hanging disconnect must be bounded");
+        assert!(hung
+            .unwrap_err()
+            .to_string()
+            .contains("notifications failed"));
+    }
 
     #[derive(Default)]
     struct RecordingHandler {

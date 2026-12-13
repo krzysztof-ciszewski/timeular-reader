@@ -2,13 +2,14 @@ extern crate core;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use btleplug::api::{Central, CentralEvent, Manager as _, Peripheral, ScanFilter};
 use btleplug::platform::{Adapter, Manager, PeripheralId};
 use clap::Parser;
 use futures::stream::StreamExt;
-use log::{debug, error, warn, LevelFilter};
+use log::{debug, error, LevelFilter};
 use simplelog::{info, ColorChoice, ConfigBuilder, TermLogger, TerminalMode};
 use tokio::{
     sync::{mpsc, watch},
@@ -69,6 +70,40 @@ impl<Id: Eq + Clone> TrackedDevices<Id> {
     }
 }
 
+const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
+
+/// Delays rescanning after reader failures so a tracker that fails the same way every time
+/// (for example, an invalid handler config) is not reconnected in a tight loop.
+struct ReconnectBackoff {
+    consecutive_failures: u32,
+}
+
+impl ReconnectBackoff {
+    fn new() -> Self {
+        Self {
+            consecutive_failures: 0,
+        }
+    }
+
+    fn delay_after_reader_stopped(&mut self, failed: bool) -> Duration {
+        if !failed {
+            self.consecutive_failures = 0;
+            return Duration::ZERO;
+        }
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let exponent = (self.consecutive_failures - 1).min(16);
+        INITIAL_RECONNECT_DELAY
+            .saturating_mul(2u32.pow(exponent))
+            .min(MAX_RECONNECT_DELAY)
+    }
+}
+
+struct ReaderFinished {
+    id: PeripheralId,
+    failed: bool,
+}
+
 struct ActiveReader {
     id: PeripheralId,
     shutdown: watch::Sender<bool>,
@@ -108,6 +143,10 @@ async fn main() -> Result<()> {
     let mut active_reader: Option<ActiveReader> = None;
     let mut scan_active = true;
     let mut tracked_devices = TrackedDevices::new();
+    let mut reconnect_backoff = ReconnectBackoff::new();
+    let resume_scan = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(resume_scan);
+    let mut resume_scan_pending = false;
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
     let mut shutdown_error = None;
@@ -123,8 +162,8 @@ async fn main() -> Result<()> {
                 }
                 break;
             }
-            finished_id = reader_finished_rx.recv(), if active_reader.is_some() => {
-                if let Some(id) = finished_id {
+            finished = reader_finished_rx.recv(), if active_reader.is_some() => {
+                if let Some(ReaderFinished { id, failed }) = finished {
                     if let Some(active_reader) = active_reader.take() {
                         debug_assert_eq!(active_reader.id, id);
                         if let Err(error) = active_reader.task.await {
@@ -136,19 +175,35 @@ async fn main() -> Result<()> {
                         tracked_devices.handle_event(DeviceEvent::ReaderStopped(id)),
                         DeviceEventAction::ResumeScan
                     ) {
-                        info!("Looking for Timeular Tracker");
-                        adapter.start_scan(ScanFilter::default()).await
-                            .context("failed to restart Bluetooth scan")?;
-                        scan_active = true;
+                        let delay = reconnect_backoff.delay_after_reader_stopped(failed);
+                        if !delay.is_zero() {
+                            info!("Retrying tracker connection in {}s", delay.as_secs());
+                        }
+                        resume_scan
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + delay);
+                        resume_scan_pending = true;
                     }
                 }
+            }
+            () = &mut resume_scan, if resume_scan_pending => {
+                resume_scan_pending = false;
+                info!("Looking for Timeular Tracker");
+                adapter.start_scan(ScanFilter::default()).await
+                    .context("failed to restart Bluetooth scan")?;
+                scan_active = true;
             }
             event = events.next() => {
                 let Some(event) = event else {
                     break;
                 };
                 let action = match event {
-                    CentralEvent::DeviceDiscovered(id) => {
+                    // btleplug reports a peripheral it already knows as DeviceUpdated, so a
+                    // tracker coming back after a disconnect never produces DeviceDiscovered.
+                    CentralEvent::DeviceDiscovered(id) | CentralEvent::DeviceUpdated(id) => {
+                        if !scan_active {
+                            continue;
+                        }
                         tracked_devices.handle_event(DeviceEvent::Discovered(id))
                     }
                     CentralEvent::DeviceDisconnected(id) => {
@@ -236,7 +291,7 @@ fn spawn_reader(
     setup: bool,
     shutdown: watch::Receiver<bool>,
     shutdown_sender: watch::Sender<bool>,
-    reader_finished: mpsc::UnboundedSender<PeripheralId>,
+    reader_finished: mpsc::UnboundedSender<ReaderFinished>,
 ) -> ActiveReader {
     info!("Connecting to tracker...");
 
@@ -245,10 +300,18 @@ fn spawn_reader(
     let reader_id = id.clone();
 
     let task = tokio::spawn(async move {
-        if let Err(error) = reader::read_tracker(task_id, adapter, setup, shutdown).await {
-            error!("Tracker reader stopped: {error:#}");
-        }
-        if reader_finished.send(reader_id).is_err() {
+        let failed = match reader::read_tracker(task_id, adapter, setup, shutdown).await {
+            Ok(()) => false,
+            Err(error) => {
+                error!("Tracker reader stopped: {error:#}");
+                true
+            }
+        };
+        let finished = ReaderFinished {
+            id: reader_id,
+            failed,
+        };
+        if reader_finished.send(finished).is_err() {
             error!("Tracker reader completion could not be reported");
         }
     });
@@ -313,8 +376,44 @@ fn create_logger(verbosity: &u8, quiet: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{should_setup, DeviceEvent, DeviceEventAction, TrackedDevices};
-    use std::{env, fs, time::SystemTime};
+    use super::{
+        should_setup, DeviceEvent, DeviceEventAction, ReconnectBackoff, TrackedDevices,
+        MAX_RECONNECT_DELAY,
+    };
+    use std::{
+        env, fs,
+        time::{Duration, SystemTime},
+    };
+
+    #[test]
+    fn reconnect_backoff_doubles_after_failures_caps_and_resets_after_success() {
+        let mut backoff = ReconnectBackoff::new();
+
+        let delays: Vec<u64> = (0..8)
+            .map(|_| backoff.delay_after_reader_stopped(true).as_secs())
+            .collect();
+        assert_eq!(delays, [1, 2, 4, 8, 16, 32, 60, 60]);
+
+        assert_eq!(backoff.delay_after_reader_stopped(false), Duration::ZERO);
+        assert_eq!(
+            backoff.delay_after_reader_stopped(true),
+            Duration::from_secs(1)
+        );
+
+        backoff.consecutive_failures = u32::MAX;
+        assert_eq!(
+            backoff.delay_after_reader_stopped(true),
+            MAX_RECONNECT_DELAY
+        );
+    }
+
+    #[test]
+    fn a_clean_reader_stop_rescans_immediately() {
+        assert_eq!(
+            ReconnectBackoff::new().delay_after_reader_stopped(false),
+            Duration::ZERO
+        );
+    }
 
     #[test]
     fn disconnect_stops_the_selected_tracker_until_its_reader_finishes() {
