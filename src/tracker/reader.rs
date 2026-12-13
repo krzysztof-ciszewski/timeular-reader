@@ -1,4 +1,4 @@
-use std::{pin::Pin, sync::Arc, time::Duration};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use crate::handler::{get_handler, Handlers};
 use anyhow::{Context as _, Result};
@@ -20,10 +20,22 @@ use super::config;
 const SUBMISSION_QUEUE_CAPACITY: usize = 100;
 const ENTRY_SUBMISSION_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(15);
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DISCONNECT_ATTEMPTS: u32 = 3;
 
+/// The tracker config and time-tracking handler built by the first successful connection.
+/// Later reconnects reuse them, so setup and handler prompts never run again mid-session.
+pub struct TrackingSession {
+    config: config::TimeularConfig,
+    handler: Arc<dyn Handler>,
+}
+
+/// Reads the tracker until it disconnects or `shutdown` fires. `session` is filled in once
+/// setup and handler initialization succeed, and is reused as-is when already present.
 pub async fn read_tracker(
     id: PeripheralId,
     adapter: Arc<Adapter>,
+    session: &mut Option<Arc<TrackingSession>>,
     setup: bool,
     shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -32,16 +44,80 @@ pub async fn read_tracker(
         .await
         .context("failed to access discovered tracker")?;
 
-    tracker.connect().await?;
+    // A tracker whose last disconnect did not go through is reused as it is.
+    if !tracker.is_connected().await.unwrap_or(false) {
+        tracker
+            .connect()
+            .await
+            .context("failed to connect to tracker")?;
+    }
     info!("Connected");
 
-    if setup {
-        setup_tracker_config(&tracker).await?;
+    // Always release the connection: a tracker left connected stops advertising and
+    // cannot be rediscovered when scanning resumes.
+    run_then_disconnect(
+        async {
+            if setup && session.is_none() {
+                setup_tracker_config(&tracker).await?;
+            }
+            read_orientation(&tracker, session, setup, shutdown).await
+        },
+        disconnect_until_released(
+            || async {
+                tracker
+                    .disconnect()
+                    .await
+                    .context("failed to disconnect from tracker")
+            },
+            || async { tracker.is_connected().await.unwrap_or(true) },
+            DISCONNECT_ATTEMPTS,
+            DISCONNECT_TIMEOUT,
+        ),
+    )
+    .await
+}
+
+async fn run_then_disconnect<W, D>(work: W, disconnect: D) -> Result<()>
+where
+    W: Future<Output = Result<()>>,
+    D: Future<Output = Result<()>>,
+{
+    let result = work.await;
+    match disconnect.await {
+        Ok(()) => debug!("Disconnected from tracker"),
+        Err(error) => warn!("{error:#}"),
     }
+    result
+}
 
-    read_orientation(&tracker, setup, shutdown).await?;
-
-    Ok(())
+/// Retries a failed or hung disconnect until the tracker reports it is no longer connected.
+async fn disconnect_until_released<D, DF, C, CF>(
+    mut disconnect: D,
+    mut is_connected: C,
+    attempts: u32,
+    timeout: Duration,
+) -> Result<()>
+where
+    D: FnMut() -> DF,
+    DF: Future<Output = Result<()>>,
+    C: FnMut() -> CF,
+    CF: Future<Output = bool>,
+{
+    for attempt in 1..=attempts {
+        match tokio::time::timeout(timeout, disconnect()).await {
+            Ok(Ok(())) => return Ok(()),
+            // Expected when the tracker already dropped the connection itself.
+            Ok(Err(error)) => debug!("Disconnect attempt {attempt}: {error:#}"),
+            Err(_) => debug!("Disconnect attempt {attempt} did not finish within {timeout:?}"),
+        }
+        let still_connected = tokio::time::timeout(timeout, is_connected())
+            .await
+            .unwrap_or(true);
+        if !still_connected {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("tracker is still connected after {attempts} disconnect attempts")
 }
 
 async fn setup_tracker_config(tracker: &impl Peripheral) -> Result<()> {
@@ -166,19 +242,33 @@ async fn get_notification_stream(
 
 async fn read_orientation(
     tracker: &impl Peripheral,
+    session: &mut Option<Arc<TrackingSession>>,
     setup: bool,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let notification_stream = get_notification_stream(tracker).await?;
 
-    let config = config::get_timeular_config()?;
-
-    debug!("Handler is: {}", config.handler);
-    let h = get_handler(setup, &config).await?;
+    let session = match session {
+        Some(session) => session.clone(),
+        None => {
+            let config = config::get_timeular_config()?;
+            debug!("Handler is: {}", config.handler);
+            let handler = get_handler(setup, &config).await?;
+            session
+                .insert(Arc::new(TrackingSession { config, handler }))
+                .clone()
+        }
+    };
 
     info!("Flip the device to the side you want to track");
     let orientations = notification_stream.map(|data| data.value.first().copied());
-    process_orientations(orientations, &config.sides, h, &mut shutdown).await
+    process_orientations(
+        orientations,
+        &session.config.sides,
+        session.handler.clone(),
+        &mut shutdown,
+    )
+    .await
 }
 
 async fn process_orientations<S>(
@@ -374,9 +464,120 @@ mod tests {
     use crate::tracker::config::{Handler, Side, TimeEntry};
 
     use super::{
-        finish_submissions, format_time_spent, process_orientations, queue_entry,
-        record_entry_with_timeout, SUBMISSION_QUEUE_CAPACITY,
+        disconnect_until_released, finish_submissions, format_time_spent, process_orientations,
+        queue_entry, record_entry_with_timeout, run_then_disconnect, SUBMISSION_QUEUE_CAPACITY,
     };
+
+    #[tokio::test]
+    async fn disconnects_after_the_reader_succeeds_or_fails() {
+        for work_fails in [false, true] {
+            let disconnects = AtomicUsize::new(0);
+            let result = run_then_disconnect(
+                async {
+                    if work_fails {
+                        anyhow::bail!("handler setup failed");
+                    }
+                    Ok(())
+                },
+                async {
+                    disconnects.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await;
+
+            assert_eq!(disconnects.load(Ordering::SeqCst), 1);
+            assert_eq!(result.is_err(), work_fails);
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_failures_do_not_replace_the_reader_result() {
+        let failed =
+            run_then_disconnect(async { Ok(()) }, async { anyhow::bail!("still connected") }).await;
+        assert!(failed.is_ok());
+
+        let work_failed =
+            run_then_disconnect(async { anyhow::bail!("notifications failed") }, async {
+                anyhow::bail!("still connected")
+            })
+            .await;
+        assert!(work_failed
+            .unwrap_err()
+            .to_string()
+            .contains("notifications failed"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_disconnect_succeeds_once_the_tracker_is_no_longer_connected() {
+        let attempts = AtomicUsize::new(0);
+        let result = disconnect_until_released(
+            || async {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                anyhow::bail!("already disconnected")
+            },
+            || async { false },
+            3,
+            Duration::from_secs(1),
+        )
+        .await;
+
+        assert!(result.is_ok());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn disconnect_retries_hangs_and_failures_while_the_tracker_stays_connected() {
+        let attempts = AtomicUsize::new(0);
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            disconnect_until_released(
+                || {
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if attempt == 0 {
+                            std::future::pending::<()>().await;
+                        }
+                        anyhow::bail!("disconnect failed")
+                    }
+                },
+                || async { true },
+                3,
+                Duration::from_millis(10),
+            ),
+        )
+        .await
+        .expect("disconnect retries must be bounded");
+
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("still connected after 3 disconnect attempts"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn disconnect_stops_retrying_after_a_later_attempt_succeeds() {
+        let attempts = AtomicUsize::new(0);
+        let result = disconnect_until_released(
+            || {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if attempt == 0 {
+                        anyhow::bail!("busy");
+                    }
+                    Ok(())
+                }
+            },
+            || async { true },
+            3,
+            Duration::from_secs(1),
+        )
+        .await;
+
+        assert!(result.is_ok());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
 
     #[derive(Default)]
     struct RecordingHandler {
