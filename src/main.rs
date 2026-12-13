@@ -1,5 +1,7 @@
 extern crate core;
 
+use std::collections::HashSet;
+use std::hash::Hash;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,6 +29,7 @@ pub mod tracker;
 enum DeviceEvent<Id> {
     Discovered(Id),
     TrackerIdentified(Id),
+    NotATracker(Id),
     Disconnected(Id),
     ReaderStopped(Id),
 }
@@ -39,20 +42,44 @@ enum DeviceEventAction<Id> {
     Ignore,
 }
 
+/// Most devices remembered as not being trackers. Devices that rotate their address show
+/// up as new devices again and again, so the list is emptied when it reaches this size;
+/// the cost is only checking each nearby device's name once more.
+const MAX_NOT_TRACKERS: usize = 1024;
+
 struct TrackedDevices<Id> {
     id: Option<Id>,
+    /// Devices whose advertised name shows they are not trackers. Nearby devices send
+    /// DeviceUpdated on every advertisement, so without this each one would be looked up
+    /// and have its properties read again and again.
+    not_trackers: HashSet<Id>,
 }
 
-impl<Id: Eq + Clone> TrackedDevices<Id> {
+impl<Id: Eq + Hash + Clone> TrackedDevices<Id> {
     fn new() -> Self {
-        Self { id: None }
+        Self {
+            id: None,
+            not_trackers: HashSet::new(),
+        }
     }
 
     fn handle_event(&mut self, event: DeviceEvent<Id>) -> DeviceEventAction<Id> {
         match event {
             DeviceEvent::Discovered(_) if self.id.is_some() => DeviceEventAction::Ignore,
+            DeviceEvent::Discovered(id) if self.not_trackers.contains(&id) => {
+                DeviceEventAction::Ignore
+            }
             DeviceEvent::Discovered(id) => DeviceEventAction::Inspect(id),
+            DeviceEvent::NotATracker(id) => {
+                if self.not_trackers.len() >= MAX_NOT_TRACKERS {
+                    self.not_trackers.clear();
+                }
+                self.not_trackers.insert(id);
+                DeviceEventAction::Ignore
+            }
             DeviceEvent::TrackerIdentified(id) if self.id.is_none() => {
+                // Scanning stops while the tracker is in use, so start the next scan fresh.
+                self.not_trackers.clear();
                 self.id = Some(id.clone());
                 DeviceEventAction::StartReader(id)
             }
@@ -243,6 +270,8 @@ async fn main() -> Result<()> {
                         continue;
                     }
                 };
+                // A device without a name yet is checked again later: its name can arrive
+                // in a later advertisement or scan response.
                 let name = match get_name(&per).await {
                     Ok(per) => per,
                     Err(_) => {
@@ -250,6 +279,7 @@ async fn main() -> Result<()> {
                     }
                 };
                 if !name.to_lowercase().contains("timeular") {
+                    tracked_devices.handle_event(DeviceEvent::NotATracker(id));
                     continue;
                 }
                 if let DeviceEventAction::StartReader(id) =
@@ -393,7 +423,7 @@ fn create_logger(verbosity: &u8, quiet: bool) -> Result<()> {
 mod tests {
     use super::{
         should_setup, DeviceEvent, DeviceEventAction, ReconnectBackoff, TrackedDevices,
-        MAX_RECONNECT_DELAY,
+        MAX_NOT_TRACKERS, MAX_RECONNECT_DELAY,
     };
     use std::{
         env, fs,
@@ -504,6 +534,79 @@ mod tests {
         assert!(matches!(
             devices.handle_event(DeviceEvent::Discovered(7)),
             DeviceEventAction::Inspect(7)
+        ));
+    }
+
+    #[test]
+    fn devices_ruled_out_by_name_are_not_inspected_again() {
+        let mut devices = TrackedDevices::new();
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::Discovered(7)),
+            DeviceEventAction::Inspect(7)
+        ));
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::NotATracker(7)),
+            DeviceEventAction::Ignore
+        ));
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::Discovered(7)),
+            DeviceEventAction::Ignore
+        ));
+
+        // Other devices, and the scan resuming after a reader stops, are unaffected.
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::Discovered(42)),
+            DeviceEventAction::Inspect(42)
+        ));
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::TrackerIdentified(42)),
+            DeviceEventAction::StartReader(42)
+        ));
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::ReaderStopped(42)),
+            DeviceEventAction::ResumeScan
+        ));
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::Discovered(42)),
+            DeviceEventAction::Inspect(42)
+        ));
+    }
+
+    #[test]
+    fn finding_a_tracker_forgets_devices_ruled_out_earlier() {
+        let mut devices = TrackedDevices::new();
+        devices.handle_event(DeviceEvent::NotATracker(7));
+        devices.handle_event(DeviceEvent::TrackerIdentified(42));
+        devices.handle_event(DeviceEvent::ReaderStopped(42));
+
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::Discovered(7)),
+            DeviceEventAction::Inspect(7)
+        ));
+    }
+
+    #[test]
+    fn the_ruled_out_list_is_emptied_when_it_reaches_its_cap() {
+        let mut devices = TrackedDevices::new();
+        for id in 0..MAX_NOT_TRACKERS {
+            devices.handle_event(DeviceEvent::NotATracker(id));
+        }
+        assert_eq!(devices.not_trackers.len(), MAX_NOT_TRACKERS);
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::Discovered(0)),
+            DeviceEventAction::Ignore
+        ));
+
+        devices.handle_event(DeviceEvent::NotATracker(MAX_NOT_TRACKERS));
+
+        assert_eq!(devices.not_trackers.len(), 1);
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::Discovered(0)),
+            DeviceEventAction::Inspect(0)
+        ));
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::Discovered(MAX_NOT_TRACKERS)),
+            DeviceEventAction::Ignore
         ));
     }
 
