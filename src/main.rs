@@ -151,6 +151,7 @@ async fn main() -> Result<()> {
 
     let mut active_reader: Option<ActiveReader> = None;
     let mut session: Option<Arc<TrackingSession>> = None;
+    let mut last_tracker: Option<PeripheralId> = None;
     let mut scan_active = true;
     let mut tracked_devices = TrackedDevices::new();
     let mut reconnect_backoff = ReconnectBackoff::new();
@@ -162,7 +163,7 @@ async fn main() -> Result<()> {
     let mut shutdown_error = None;
 
     loop {
-        tokio::select! {
+        let action = tokio::select! {
             signal_result = &mut ctrl_c => {
                 match signal_result {
                     Ok(()) => info!("Shutdown requested"),
@@ -183,7 +184,7 @@ async fn main() -> Result<()> {
                 }
 
                 if matches!(
-                    tracked_devices.handle_event(DeviceEvent::ReaderStopped(finished.id)),
+                    tracked_devices.handle_event(DeviceEvent::ReaderStopped(finished.id.clone())),
                     DeviceEventAction::ResumeScan
                 ) {
                     let delay = reconnect_backoff.delay_after_reader_stopped(outcome.failed);
@@ -194,7 +195,9 @@ async fn main() -> Result<()> {
                         .as_mut()
                         .reset(tokio::time::Instant::now() + delay);
                     resume_scan_pending = true;
+                    last_tracker = Some(finished.id);
                 }
+                continue;
             }
             () = &mut resume_scan, if resume_scan_pending => {
                 resume_scan_pending = false;
@@ -202,12 +205,21 @@ async fn main() -> Result<()> {
                 adapter.start_scan(ScanFilter::default()).await
                     .context("failed to restart Bluetooth scan")?;
                 scan_active = true;
+                // A tracker that is still connected does not advertise, so scanning alone
+                // would never find it again.
+                match last_tracker.take() {
+                    Some(id) if is_connected(&adapter, &id).await => {
+                        info!("Tracker is still connected, reusing the connection");
+                        tracked_devices.handle_event(DeviceEvent::Discovered(id))
+                    }
+                    _ => continue,
+                }
             }
             event = events.next() => {
                 let Some(event) = event else {
                     break;
                 };
-                let action = match event {
+                match event {
                     // btleplug reports a peripheral it already knows as DeviceUpdated, so a
                     // tracker coming back after a disconnect never produces DeviceDiscovered.
                     CentralEvent::DeviceDiscovered(id) | CentralEvent::DeviceUpdated(id) => {
@@ -220,46 +232,48 @@ async fn main() -> Result<()> {
                         tracked_devices.handle_event(DeviceEvent::Disconnected(id))
                     }
                     _ => continue,
-                };
-                match action {
-                    DeviceEventAction::Inspect(id) => {
-                        let per = match adapter.peripheral(&id).await {
-                            Ok(per) => per,
-                            Err(_) => {
-                                continue;
-                            }
-                        };
-                        let name = match get_name(&per).await {
-                            Ok(per) => per,
-                            Err(_) => {
-                                continue;
-                            }
-                        };
-                        if !name.to_lowercase().contains("timeular") {
-                            continue;
-                        }
-                        if let DeviceEventAction::StartReader(id) =
-                            tracked_devices.handle_event(DeviceEvent::TrackerIdentified(id))
-                        {
-                            adapter.stop_scan().await
-                                .context("failed to stop Bluetooth scan after finding tracker")?;
-                            scan_active = false;
-                            active_reader = Some(spawn_reader(id, &adapter, session.clone(), setup));
-                        }
-                    }
-                    DeviceEventAction::StartReader(_) => {
-                        unreachable!("reader starts are only requested after tracker identification")
-                    }
-                    DeviceEventAction::Stop => {
-                        info!("Tracker disconnected");
-                        if let Some(active_reader) = &active_reader {
-                            active_reader.shutdown.send_replace(true);
-                        }
-                    }
-                    DeviceEventAction::ResumeScan => {}
-                    DeviceEventAction::Ignore => {}
                 }
             }
+        };
+        match action {
+            DeviceEventAction::Inspect(id) => {
+                let per = match adapter.peripheral(&id).await {
+                    Ok(per) => per,
+                    Err(_) => {
+                        continue;
+                    }
+                };
+                let name = match get_name(&per).await {
+                    Ok(per) => per,
+                    Err(_) => {
+                        continue;
+                    }
+                };
+                if !name.to_lowercase().contains("timeular") {
+                    continue;
+                }
+                if let DeviceEventAction::StartReader(id) =
+                    tracked_devices.handle_event(DeviceEvent::TrackerIdentified(id))
+                {
+                    adapter
+                        .stop_scan()
+                        .await
+                        .context("failed to stop Bluetooth scan after finding tracker")?;
+                    scan_active = false;
+                    active_reader = Some(spawn_reader(id, &adapter, session.clone(), setup));
+                }
+            }
+            DeviceEventAction::StartReader(_) => {
+                unreachable!("reader starts are only requested after tracker identification")
+            }
+            DeviceEventAction::Stop => {
+                info!("Tracker disconnected");
+                if let Some(active_reader) = &active_reader {
+                    active_reader.shutdown.send_replace(true);
+                }
+            }
+            DeviceEventAction::ResumeScan => {}
+            DeviceEventAction::Ignore => {}
         }
     }
 
@@ -315,6 +329,13 @@ fn spawn_reader(
     });
 
     ActiveReader { id, shutdown, task }
+}
+
+async fn is_connected(adapter: &Adapter, id: &PeripheralId) -> bool {
+    match adapter.peripheral(id).await {
+        Ok(peripheral) => peripheral.is_connected().await.unwrap_or(false),
+        Err(_) => false,
+    }
 }
 
 async fn get_adapter() -> Result<Adapter> {
