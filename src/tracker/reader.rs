@@ -22,9 +22,19 @@ const ENTRY_SUBMISSION_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(15);
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The tracker config and time-tracking handler built by the first successful connection.
+/// Later reconnects reuse them, so setup and handler prompts never run again mid-session.
+pub struct TrackingSession {
+    config: config::TimeularConfig,
+    handler: Arc<dyn Handler>,
+}
+
+/// Reads the tracker until it disconnects or `shutdown` fires. `session` is filled in once
+/// setup and handler initialization succeed, and is reused as-is when already present.
 pub async fn read_tracker(
     id: PeripheralId,
     adapter: Arc<Adapter>,
+    session: &mut Option<Arc<TrackingSession>>,
     setup: bool,
     shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -43,10 +53,10 @@ pub async fn read_tracker(
     // cannot be rediscovered when scanning resumes.
     run_then_disconnect(
         async {
-            if setup {
+            if setup && session.is_none() {
                 setup_tracker_config(&tracker).await?;
             }
-            read_orientation(&tracker, setup, shutdown).await
+            read_orientation(&tracker, session, setup, shutdown).await
         },
         async {
             tracker
@@ -196,19 +206,33 @@ async fn get_notification_stream(
 
 async fn read_orientation(
     tracker: &impl Peripheral,
+    session: &mut Option<Arc<TrackingSession>>,
     setup: bool,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let notification_stream = get_notification_stream(tracker).await?;
 
-    let config = config::get_timeular_config()?;
-
-    debug!("Handler is: {}", config.handler);
-    let h = get_handler(setup, &config).await?;
+    let session = match session {
+        Some(session) => session.clone(),
+        None => {
+            let config = config::get_timeular_config()?;
+            debug!("Handler is: {}", config.handler);
+            let handler = get_handler(setup, &config).await?;
+            session
+                .insert(Arc::new(TrackingSession { config, handler }))
+                .clone()
+        }
+    };
 
     info!("Flip the device to the side you want to track");
     let orientations = notification_stream.map(|data| data.value.first().copied());
-    process_orientations(orientations, &config.sides, h, &mut shutdown).await
+    process_orientations(
+        orientations,
+        &session.config.sides,
+        session.handler.clone(),
+        &mut shutdown,
+    )
+    .await
 }
 
 async fn process_orientations<S>(

@@ -16,7 +16,7 @@ use tokio::{
     task::{JoinError, JoinHandle},
 };
 
-use crate::tracker::reader;
+use crate::tracker::reader::{self, TrackingSession};
 
 pub mod config;
 pub mod handler;
@@ -100,6 +100,7 @@ impl ReconnectBackoff {
 }
 
 struct ReaderOutcome {
+    session: Option<Arc<TrackingSession>>,
     failed: bool,
 }
 
@@ -149,6 +150,7 @@ async fn main() -> Result<()> {
     adapter.start_scan(ScanFilter::default()).await?;
 
     let mut active_reader: Option<ActiveReader> = None;
+    let mut session: Option<Arc<TrackingSession>> = None;
     let mut scan_active = true;
     let mut tracked_devices = TrackedDevices::new();
     let mut reconnect_backoff = ReconnectBackoff::new();
@@ -174,8 +176,11 @@ async fn main() -> Result<()> {
                 let finished = active_reader.take().expect("only an active reader can finish");
                 let outcome = joined.unwrap_or_else(|error| {
                     error!("Tracker reader task failed: {error}");
-                    ReaderOutcome { failed: true }
+                    ReaderOutcome { session: None, failed: true }
                 });
+                if outcome.session.is_some() {
+                    session = outcome.session;
+                }
 
                 if matches!(
                     tracked_devices.handle_event(DeviceEvent::ReaderStopped(finished.id)),
@@ -239,7 +244,7 @@ async fn main() -> Result<()> {
                             adapter.stop_scan().await
                                 .context("failed to stop Bluetooth scan after finding tracker")?;
                             scan_active = false;
-                            active_reader = Some(spawn_reader(id, &adapter, setup));
+                            active_reader = Some(spawn_reader(id, &adapter, session.clone(), setup));
                         }
                     }
                     DeviceEventAction::StartReader(_) => {
@@ -282,7 +287,14 @@ fn should_setup(requested: bool, config_path: &Path) -> std::io::Result<bool> {
     Ok(requested || !config_path.try_exists()?)
 }
 
-fn spawn_reader(id: PeripheralId, adapter: &Arc<Adapter>, setup: bool) -> ActiveReader {
+/// Starts reading `id`. Setup and handler prompts run only until the first successful
+/// connection fills in the session; later readers reuse it.
+fn spawn_reader(
+    id: PeripheralId,
+    adapter: &Arc<Adapter>,
+    session: Option<Arc<TrackingSession>>,
+    setup: bool,
+) -> ActiveReader {
     info!("Connecting to tracker...");
 
     let adapter = adapter.clone();
@@ -290,14 +302,16 @@ fn spawn_reader(id: PeripheralId, adapter: &Arc<Adapter>, setup: bool) -> Active
     let (shutdown, shutdown_rx) = watch::channel(false);
 
     let task = tokio::spawn(async move {
-        let failed = match reader::read_tracker(task_id, adapter, setup, shutdown_rx).await {
-            Ok(()) => false,
-            Err(error) => {
-                error!("Tracker reader stopped: {error:#}");
-                true
-            }
-        };
-        ReaderOutcome { failed }
+        let mut session = session;
+        let failed =
+            match reader::read_tracker(task_id, adapter, &mut session, setup, shutdown_rx).await {
+                Ok(()) => false,
+                Err(error) => {
+                    error!("Tracker reader stopped: {error:#}");
+                    true
+                }
+            };
+        ReaderOutcome { session, failed }
     });
 
     ActiveReader { id, shutdown, task }
