@@ -12,8 +12,8 @@ use futures::stream::StreamExt;
 use log::{debug, error, LevelFilter};
 use simplelog::{info, ColorChoice, ConfigBuilder, TermLogger, TerminalMode};
 use tokio::{
-    sync::{mpsc, watch},
-    task::JoinHandle,
+    sync::watch,
+    task::{JoinError, JoinHandle},
 };
 
 use crate::tracker::reader;
@@ -99,15 +99,24 @@ impl ReconnectBackoff {
     }
 }
 
-struct ReaderFinished {
-    id: PeripheralId,
+struct ReaderOutcome {
     failed: bool,
 }
 
 struct ActiveReader {
     id: PeripheralId,
     shutdown: watch::Sender<bool>,
-    task: JoinHandle<()>,
+    task: JoinHandle<ReaderOutcome>,
+}
+
+/// Waits for the active reader's task, including one that panicked.
+async fn join_active_reader(
+    active_reader: &mut Option<ActiveReader>,
+) -> Result<ReaderOutcome, JoinError> {
+    match active_reader {
+        Some(active_reader) => (&mut active_reader.task).await,
+        None => std::future::pending().await,
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -139,7 +148,6 @@ async fn main() -> Result<()> {
 
     adapter.start_scan(ScanFilter::default()).await?;
 
-    let (reader_finished_tx, mut reader_finished_rx) = mpsc::unbounded_channel();
     let mut active_reader: Option<ActiveReader> = None;
     let mut scan_active = true;
     let mut tracked_devices = TrackedDevices::new();
@@ -162,28 +170,25 @@ async fn main() -> Result<()> {
                 }
                 break;
             }
-            finished = reader_finished_rx.recv(), if active_reader.is_some() => {
-                if let Some(ReaderFinished { id, failed }) = finished {
-                    if let Some(active_reader) = active_reader.take() {
-                        debug_assert_eq!(active_reader.id, id);
-                        if let Err(error) = active_reader.task.await {
-                            error!("Tracker reader task failed: {error}");
-                        }
-                    }
+            joined = join_active_reader(&mut active_reader), if active_reader.is_some() => {
+                let finished = active_reader.take().expect("only an active reader can finish");
+                let outcome = joined.unwrap_or_else(|error| {
+                    error!("Tracker reader task failed: {error}");
+                    ReaderOutcome { failed: true }
+                });
 
-                    if matches!(
-                        tracked_devices.handle_event(DeviceEvent::ReaderStopped(id)),
-                        DeviceEventAction::ResumeScan
-                    ) {
-                        let delay = reconnect_backoff.delay_after_reader_stopped(failed);
-                        if !delay.is_zero() {
-                            info!("Retrying tracker connection in {}s", delay.as_secs());
-                        }
-                        resume_scan
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + delay);
-                        resume_scan_pending = true;
+                if matches!(
+                    tracked_devices.handle_event(DeviceEvent::ReaderStopped(finished.id)),
+                    DeviceEventAction::ResumeScan
+                ) {
+                    let delay = reconnect_backoff.delay_after_reader_stopped(outcome.failed);
+                    if !delay.is_zero() {
+                        info!("Retrying tracker connection in {}s", delay.as_secs());
                     }
+                    resume_scan
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + delay);
+                    resume_scan_pending = true;
                 }
             }
             () = &mut resume_scan, if resume_scan_pending => {
@@ -234,15 +239,7 @@ async fn main() -> Result<()> {
                             adapter.stop_scan().await
                                 .context("failed to stop Bluetooth scan after finding tracker")?;
                             scan_active = false;
-                            let (shutdown_tx, shutdown_rx) = watch::channel(false);
-                            active_reader = Some(spawn_reader(
-                                id,
-                                &adapter,
-                                setup,
-                                shutdown_rx,
-                                shutdown_tx,
-                                reader_finished_tx.clone(),
-                            ));
+                            active_reader = Some(spawn_reader(id, &adapter, setup));
                         }
                     }
                     DeviceEventAction::StartReader(_) => {
@@ -285,42 +282,25 @@ fn should_setup(requested: bool, config_path: &Path) -> std::io::Result<bool> {
     Ok(requested || !config_path.try_exists()?)
 }
 
-fn spawn_reader(
-    id: PeripheralId,
-    adapter: &Arc<Adapter>,
-    setup: bool,
-    shutdown: watch::Receiver<bool>,
-    shutdown_sender: watch::Sender<bool>,
-    reader_finished: mpsc::UnboundedSender<ReaderFinished>,
-) -> ActiveReader {
+fn spawn_reader(id: PeripheralId, adapter: &Arc<Adapter>, setup: bool) -> ActiveReader {
     info!("Connecting to tracker...");
 
     let adapter = adapter.clone();
     let task_id = id.clone();
-    let reader_id = id.clone();
+    let (shutdown, shutdown_rx) = watch::channel(false);
 
     let task = tokio::spawn(async move {
-        let failed = match reader::read_tracker(task_id, adapter, setup, shutdown).await {
+        let failed = match reader::read_tracker(task_id, adapter, setup, shutdown_rx).await {
             Ok(()) => false,
             Err(error) => {
                 error!("Tracker reader stopped: {error:#}");
                 true
             }
         };
-        let finished = ReaderFinished {
-            id: reader_id,
-            failed,
-        };
-        if reader_finished.send(finished).is_err() {
-            error!("Tracker reader completion could not be reported");
-        }
+        ReaderOutcome { failed }
     });
 
-    ActiveReader {
-        id,
-        shutdown: shutdown_sender,
-        task,
-    }
+    ActiveReader { id, shutdown, task }
 }
 
 async fn get_adapter() -> Result<Adapter> {
