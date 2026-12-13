@@ -1,7 +1,7 @@
 extern crate core;
 
+use std::path::Path;
 use std::sync::Arc;
-use std::{collections::HashSet, hash::Hash, path::Path};
 
 use anyhow::{Context as _, Result};
 use btleplug::api::{Central, CentralEvent, Manager as _, Peripheral, ScanFilter};
@@ -10,7 +10,10 @@ use clap::Parser;
 use futures::stream::StreamExt;
 use log::{debug, error, warn, LevelFilter};
 use simplelog::{info, ColorChoice, ConfigBuilder, TermLogger, TerminalMode};
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
 
 use crate::tracker::reader;
 
@@ -24,46 +27,52 @@ enum DeviceEvent<Id> {
     Discovered(Id),
     TrackerIdentified(Id),
     Disconnected(Id),
+    ReaderStopped(Id),
 }
 
 enum DeviceEventAction<Id> {
     Inspect(Id),
     StartReader(Id),
     Stop,
+    ResumeScan,
     Ignore,
 }
 
 struct TrackedDevices<Id> {
-    ids: HashSet<Id>,
+    id: Option<Id>,
 }
 
-impl<Id: Eq + Hash + Clone> TrackedDevices<Id> {
+impl<Id: Eq + Clone> TrackedDevices<Id> {
     fn new() -> Self {
-        Self {
-            ids: HashSet::new(),
-        }
-    }
-
-    fn contains(&self, id: &Id) -> bool {
-        self.ids.contains(id)
-    }
-
-    fn register(&mut self, id: Id) -> bool {
-        self.ids.insert(id)
+        Self { id: None }
     }
 
     fn handle_event(&mut self, event: DeviceEvent<Id>) -> DeviceEventAction<Id> {
         match event {
-            DeviceEvent::Discovered(id) if self.contains(&id) => DeviceEventAction::Ignore,
+            DeviceEvent::Discovered(_) if self.id.is_some() => DeviceEventAction::Ignore,
             DeviceEvent::Discovered(id) => DeviceEventAction::Inspect(id),
-            DeviceEvent::TrackerIdentified(id) if self.register(id.clone()) => {
+            DeviceEvent::TrackerIdentified(id) if self.id.is_none() => {
+                self.id = Some(id.clone());
                 DeviceEventAction::StartReader(id)
             }
             DeviceEvent::TrackerIdentified(_) => DeviceEventAction::Ignore,
-            DeviceEvent::Disconnected(id) if self.ids.remove(&id) => DeviceEventAction::Stop,
+            DeviceEvent::Disconnected(id) if self.id.as_ref() == Some(&id) => {
+                DeviceEventAction::Stop
+            }
             DeviceEvent::Disconnected(_) => DeviceEventAction::Ignore,
+            DeviceEvent::ReaderStopped(id) if self.id.as_ref() == Some(&id) => {
+                self.id = None;
+                DeviceEventAction::ResumeScan
+            }
+            DeviceEvent::ReaderStopped(_) => DeviceEventAction::Ignore,
         }
     }
+}
+
+struct ActiveReader {
+    id: PeripheralId,
+    shutdown: watch::Sender<bool>,
+    task: JoinHandle<()>,
 }
 
 #[derive(Parser, Debug)]
@@ -95,8 +104,9 @@ async fn main() -> Result<()> {
 
     adapter.start_scan(ScanFilter::default()).await?;
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let mut readers: Vec<JoinHandle<()>> = Vec::new();
+    let (reader_finished_tx, mut reader_finished_rx) = mpsc::unbounded_channel();
+    let mut active_reader: Option<ActiveReader> = None;
+    let mut scan_active = true;
     let mut tracked_devices = TrackedDevices::new();
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
@@ -112,6 +122,26 @@ async fn main() -> Result<()> {
                     }
                 }
                 break;
+            }
+            finished_id = reader_finished_rx.recv(), if active_reader.is_some() => {
+                if let Some(id) = finished_id {
+                    if let Some(active_reader) = active_reader.take() {
+                        debug_assert_eq!(active_reader.id, id);
+                        if let Err(error) = active_reader.task.await {
+                            error!("Tracker reader task failed: {error}");
+                        }
+                    }
+
+                    if matches!(
+                        tracked_devices.handle_event(DeviceEvent::ReaderStopped(id)),
+                        DeviceEventAction::ResumeScan
+                    ) {
+                        info!("Looking for Timeular Tracker");
+                        adapter.start_scan(ScanFilter::default()).await
+                            .context("failed to restart Bluetooth scan")?;
+                        scan_active = true;
+                    }
+                }
             }
             event = events.next() => {
                 let Some(event) = event else {
@@ -130,15 +160,13 @@ async fn main() -> Result<()> {
                     DeviceEventAction::Inspect(id) => {
                         let per = match adapter.peripheral(&id).await {
                             Ok(per) => per,
-                            Err(error) => {
-                                warn!("Failed to inspect discovered Bluetooth device: {error}");
+                            Err(_) => {
                                 continue;
                             }
                         };
                         let name = match get_name(&per).await {
                             Ok(per) => per,
-                            Err(error) => {
-                                warn!("Failed to read discovered Bluetooth device name: {error:#}");
+                            Err(_) => {
                                 continue;
                             }
                         };
@@ -148,7 +176,18 @@ async fn main() -> Result<()> {
                         if let DeviceEventAction::StartReader(id) =
                             tracked_devices.handle_event(DeviceEvent::TrackerIdentified(id))
                         {
-                            readers.push(spawn_reader(id, &adapter, setup, shutdown_rx.clone()));
+                            adapter.stop_scan().await
+                                .context("failed to stop Bluetooth scan after finding tracker")?;
+                            scan_active = false;
+                            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+                            active_reader = Some(spawn_reader(
+                                id,
+                                &adapter,
+                                setup,
+                                shutdown_rx,
+                                shutdown_tx,
+                                reader_finished_tx.clone(),
+                            ));
                         }
                     }
                     DeviceEventAction::StartReader(_) => {
@@ -156,19 +195,29 @@ async fn main() -> Result<()> {
                     }
                     DeviceEventAction::Stop => {
                         info!("Tracker disconnected");
-                        break;
+                        if let Some(active_reader) = &active_reader {
+                            active_reader.shutdown.send_replace(true);
+                        }
                     }
+                    DeviceEventAction::ResumeScan => {}
                     DeviceEventAction::Ignore => {}
                 }
             }
         }
     }
 
-    shutdown_tx.send_replace(true);
-    for reader in readers {
-        if let Err(error) = reader.await {
+    if let Some(active_reader) = active_reader {
+        active_reader.shutdown.send_replace(true);
+        if let Err(error) = active_reader.task.await {
             error!("Tracker reader task failed: {error}");
         }
+    }
+
+    if scan_active {
+        adapter
+            .stop_scan()
+            .await
+            .context("failed to stop Bluetooth scan during shutdown")?;
     }
 
     match shutdown_error {
@@ -186,16 +235,29 @@ fn spawn_reader(
     adapter: &Arc<Adapter>,
     setup: bool,
     shutdown: watch::Receiver<bool>,
-) -> JoinHandle<()> {
+    shutdown_sender: watch::Sender<bool>,
+    reader_finished: mpsc::UnboundedSender<PeripheralId>,
+) -> ActiveReader {
     info!("Connecting to tracker...");
 
     let adapter = adapter.clone();
+    let task_id = id.clone();
+    let reader_id = id.clone();
 
-    tokio::spawn(async move {
-        if let Err(error) = reader::read_tracker(id, adapter, setup, shutdown).await {
+    let task = tokio::spawn(async move {
+        if let Err(error) = reader::read_tracker(task_id, adapter, setup, shutdown).await {
             error!("Tracker reader stopped: {error:#}");
         }
-    })
+        if reader_finished.send(reader_id).is_err() {
+            error!("Tracker reader completion could not be reported");
+        }
+    });
+
+    ActiveReader {
+        id,
+        shutdown: shutdown_sender,
+        task,
+    }
 }
 
 async fn get_adapter() -> Result<Adapter> {
@@ -255,9 +317,12 @@ mod tests {
     use std::{env, fs, time::SystemTime};
 
     #[test]
-    fn known_disconnect_stops_tracking_and_repeated_disconnect_is_ignored() {
+    fn disconnect_stops_the_selected_tracker_until_its_reader_finishes() {
         let mut devices = TrackedDevices::new();
-        assert!(devices.register(42));
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::TrackerIdentified(42)),
+            DeviceEventAction::StartReader(42)
+        ));
 
         assert!(matches!(
             devices.handle_event(DeviceEvent::Disconnected(42)),
@@ -265,47 +330,76 @@ mod tests {
         ));
         assert!(matches!(
             devices.handle_event(DeviceEvent::Disconnected(42)),
+            DeviceEventAction::Stop
+        ));
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::Discovered(7)),
             DeviceEventAction::Ignore
+        ));
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::ReaderStopped(42)),
+            DeviceEventAction::ResumeScan
+        ));
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::Discovered(7)),
+            DeviceEventAction::Inspect(7)
         ));
     }
 
     #[test]
     fn unrelated_disconnect_is_ignored() {
         let mut devices = TrackedDevices::new();
-        assert!(devices.register(42));
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::TrackerIdentified(42)),
+            DeviceEventAction::StartReader(42)
+        ));
 
         assert!(matches!(
             devices.handle_event(DeviceEvent::Disconnected(7)),
             DeviceEventAction::Ignore
         ));
-        assert!(devices.contains(&42));
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::Discovered(7)),
+            DeviceEventAction::Ignore
+        ));
     }
 
     #[test]
-    fn repeated_discovery_starts_only_one_reader_per_device() {
+    fn only_one_distinct_tracker_is_selected_until_its_reader_stops() {
         let mut devices = TrackedDevices::new();
-        let mut readers_started = 0;
-
-        for id in [42, 42, 7, 42, 7] {
-            if let DeviceEventAction::Inspect(id) =
-                devices.handle_event(DeviceEvent::Discovered(id))
-            {
-                if matches!(
-                    devices.handle_event(DeviceEvent::TrackerIdentified(id)),
-                    DeviceEventAction::StartReader(_)
-                ) {
-                    readers_started += 1;
-                }
-            }
-        }
-
-        assert_eq!(readers_started, 2);
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::Discovered(42)),
+            DeviceEventAction::Inspect(42)
+        ));
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::TrackerIdentified(42)),
+            DeviceEventAction::StartReader(42)
+        ));
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::Discovered(7)),
+            DeviceEventAction::Ignore
+        ));
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::TrackerIdentified(7)),
+            DeviceEventAction::Ignore
+        ));
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::ReaderStopped(42)),
+            DeviceEventAction::ResumeScan
+        ));
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::Discovered(7)),
+            DeviceEventAction::Inspect(7)
+        ));
     }
 
     #[test]
     fn disconnect_handling_does_not_request_device_inspection() {
         let mut devices = TrackedDevices::new();
-        assert!(devices.register(42));
+        assert!(matches!(
+            devices.handle_event(DeviceEvent::TrackerIdentified(42)),
+            DeviceEventAction::StartReader(42)
+        ));
         let mut peripheral_lookups = 0;
         let mut name_lookups = 0;
 
